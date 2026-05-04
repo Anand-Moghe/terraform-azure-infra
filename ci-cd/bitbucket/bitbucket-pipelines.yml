@@ -1,0 +1,180 @@
+###############################################################################
+# Bitbucket Pipelines — Terraform CI/CD for Azure
+###############################################################################
+
+image: hashicorp/terraform:1.7
+
+options:
+  max-time: 30
+
+definitions:
+  steps:
+    - step: &terraform-fmt-check
+        name: "Terraform Format Check"
+        script:
+          - cd environments/${ENVIRONMENT}
+          - terraform fmt -check -recursive -diff
+          - cd ../../modules
+          - terraform fmt -check -recursive -diff
+
+    - step: &terraform-validate
+        name: "Terraform Validate"
+        script:
+          - cd environments/${ENVIRONMENT}
+          - terraform init -input=false -backend=false
+          - terraform validate
+
+    - step: &terraform-plan
+        name: "Terraform Plan"
+        script:
+          - cd environments/${ENVIRONMENT}
+          - terraform init -input=false
+          - terraform plan -var-file=${ENVIRONMENT}.tfvars -input=false -out=tfplan
+          - terraform show -no-color tfplan > plan_output.txt
+          - cat plan_output.txt
+        artifacts:
+          - environments/**/tfplan
+          - environments/**/plan_output.txt
+
+    - step: &terraform-apply
+        name: "Terraform Apply"
+        script:
+          - cd environments/${ENVIRONMENT}
+          - terraform init -input=false
+          - terraform apply -auto-approve -input=false tfplan
+
+pipelines:
+  pull-requests:
+    "**":
+      - parallel:
+          - step:
+              <<: *terraform-fmt-check
+              name: "Fmt Check (dev)"
+              variables:
+                ENVIRONMENT: "dev"
+          - step:
+              <<: *terraform-fmt-check
+              name: "Fmt Check (qa)"
+              variables:
+                ENVIRONMENT: "qa"
+
+      - step:
+          <<: *terraform-validate
+          name: "Validate (dev)"
+          variables:
+            ENVIRONMENT: "dev"
+
+      - step:
+          <<: *terraform-plan
+          name: "Plan (dev)"
+          variables:
+            ENVIRONMENT: "dev"
+
+  branches:
+    dev:
+      - step:
+          <<: *terraform-validate
+          name: "Validate (dev)"
+          variables:
+            ENVIRONMENT: "dev"
+      - step:
+          <<: *terraform-plan
+          name: "Plan (dev)"
+          variables:
+            ENVIRONMENT: "dev"
+      - step:
+          <<: *terraform-apply
+          name: "Apply (dev)"
+          deployment: dev
+          variables:
+            ENVIRONMENT: "dev"
+
+    qa:
+      - step:
+          <<: *terraform-validate
+          name: "Validate (qa)"
+          variables:
+            ENVIRONMENT: "qa"
+      - step:
+          <<: *terraform-plan
+          name: "Plan (qa)"
+          variables:
+            ENVIRONMENT: "qa"
+      - step:
+          <<: *terraform-apply
+          name: "Apply (qa)"
+          deployment: qa
+          variables:
+            ENVIRONMENT: "qa"
+
+    staging:
+      - step:
+          <<: *terraform-validate
+          name: "Validate (staging)"
+          variables:
+            ENVIRONMENT: "staging"
+      - step:
+          <<: *terraform-plan
+          name: "Plan (staging)"
+          variables:
+            ENVIRONMENT: "staging"
+      - step:
+          <<: *terraform-apply
+          name: "Apply (staging)"
+          deployment: staging
+          variables:
+            ENVIRONMENT: "staging"
+          trigger: manual
+
+    main:
+      - step:
+          <<: *terraform-validate
+          name: "Validate (prod)"
+          variables:
+            ENVIRONMENT: "prod"
+      - step:
+          <<: *terraform-plan
+          name: "Plan (prod)"
+          variables:
+            ENVIRONMENT: "prod"
+      - step:
+          <<: *terraform-apply
+          name: "Apply (prod)"
+          deployment: prod
+          variables:
+            ENVIRONMENT: "prod"
+          trigger: manual
+
+  custom:
+    plan-environment:
+      - variables:
+          - name: ENVIRONMENT
+            default: "dev"
+            allowed-values: ["dev", "qa", "staging", "prod"]
+      - step:
+          <<: *terraform-plan
+          name: "Plan (${ENVIRONMENT})"
+
+    drift-detection:
+      - variables:
+          - name: ENVIRONMENT
+            default: "dev"
+            allowed-values: ["dev", "qa", "staging", "prod"]
+      - step:
+          name: "Drift Detection (${ENVIRONMENT})"
+          script:
+            - cd environments/${ENVIRONMENT}
+            - terraform init -input=false
+            - |
+              terraform plan -var-file=${ENVIRONMENT}.tfvars \
+                -input=false -detailed-exitcode -no-color 2>&1 | tee drift_output.txt
+              EXIT_CODE=$?
+              if [ $EXIT_CODE -eq 0 ]; then
+                echo "No drift detected"
+              elif [ $EXIT_CODE -eq 2 ]; then
+                echo "DRIFT DETECTED"
+                exit 1
+              else
+                echo "Plan failed"
+                exit 1
+              fi
